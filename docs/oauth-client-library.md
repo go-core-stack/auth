@@ -147,6 +147,7 @@ type TokenEntry struct {
     IDToken      string       `bson:"idToken,omitempty"`      // encrypted at rest
     State        SessionState `bson:"state"`
     LastRefresh  int64        `bson:"lastRefresh,omitempty"`
+    LastRefreshAttempt int64  `bson:"lastRefreshAttempt,omitempty"` // last failed on-demand exchange
     ErrorReason  string       `bson:"errorReason,omitempty"`
 }
 
@@ -345,7 +346,7 @@ and `HandleCallback` recovers it to store the resulting token under the correct
 
 ```go
 func (m *OAuthManager) GetToken(ctx context.Context, serverURL, clientRef, accountID string) (*TokenEntry, error)        // near-expiry auto-refresh
-func (m *OAuthManager) RefreshToken(ctx context.Context, serverURL, clientRef, accountID string) (*TokenEntry, error)    // forced
+func (m *OAuthManager) RefreshToken(ctx context.Context, serverURL, clientRef, accountID string, opts ...RefreshOption) (*TokenEntry, error) // forced; WithMinInterval(d)
 func (m *OAuthManager) RevokeToken(ctx context.Context, serverURL, clientRef, accountID string) error                    // RFC 7009
 func (m *OAuthManager) DeleteToken(ctx context.Context, serverURL, clientRef, accountID string) error
 func (m *OAuthManager) GetSessionState(ctx context.Context, serverURL, clientRef, accountID string) (SessionState, error)
@@ -421,6 +422,25 @@ GetToken(serverURL, clientRef, accountID)
       │     invalid_client→ state=revoked (re-register)
       └── release lock; return token
 ```
+
+Every write after the exchange, here and in the reconciler, is conditional on
+the stored `lastRefresh` and `state` still being those read under the lock. The
+authorization callback and `RevokeToken` do not take the refresh lock, so a new
+grant or a revocation can land during the exchange; the write then misses and
+the entry stored now is returned (or, in the reconciler, requeued from) instead
+of being overwritten. An entry deleted in that window is not re-created. The
+guard cannot tell apart two writes that land on one entry within the same
+second with the same state.
+
+`RefreshToken` with `WithMinInterval(d)` (d > 0) does not exchange within `d`
+of the last refresh — it returns the stored token — or, while the session is
+failed, within `d` of the last failed exchange, when it returns an
+`Unavailable` error whose message names no permanent failure. A failed
+on-demand exchange records `lastRefreshAttempt`; a failure of the proactive
+reconciler does not, and holds nothing back. A new grant makes the session
+active, so it is never held back by an earlier attempt. Both instants are
+stored in whole seconds and `d` is counted from the end of the stored second,
+so the hold lasts between `d` and `d`+1s.
 
 ---
 
