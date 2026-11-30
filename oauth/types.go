@@ -154,7 +154,14 @@ type TokenEntry struct {
 	// RefreshPolicyRefreshable (the zero value) on decode, the correct default.
 	RefreshPolicy RefreshPolicy `bson:"refreshPolicy"`
 	LastRefresh   int64         `bson:"lastRefresh,omitempty"`
-	ErrorReason   string        `bson:"errorReason,omitempty"`
+	// LastRefreshAttempt records, in Unix seconds, the last on-demand refresh
+	// exchange that failed. While the session is failed it lets a forced
+	// refresh with a minimum interval (WithMinInterval) hold back the next
+	// exchange. Zero, and absent from the document, until a failure sets it;
+	// a new grant leaves it in place but makes the session active, so it no
+	// longer counts.
+	LastRefreshAttempt int64  `bson:"lastRefreshAttempt,omitempty"`
+	ErrorReason        string `bson:"errorReason,omitempty"`
 }
 
 // --- pending_auth_states ---

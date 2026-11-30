@@ -11,6 +11,7 @@ import (
 	"github.com/go-core-stack/core/errors"
 	"github.com/go-core-stack/core/reconciler"
 	coresync "github.com/go-core-stack/core/sync"
+	"github.com/go-core-stack/core/table"
 )
 
 // Reconciler controller names registered with the embedded
@@ -60,10 +61,17 @@ type pendingStateTableAPI interface {
 	DeleteKey(ctx context.Context, key *PendingAuthStateKey) error
 }
 
+// tokenFinder is the read half of the token table, shared by the refresh paths
+// that re-read an entry after a conditional write misses.
+type tokenFinder interface {
+	Find(ctx context.Context, key *TokenKey) (*TokenEntry, error)
+}
+
 // tokenTableAPI is the subset of the token table the refresh reconciler needs.
+// Its writes are conditional (refreshGuard), so it has no plain Update.
 type tokenTableAPI interface {
 	Find(ctx context.Context, key *TokenKey) (*TokenEntry, error)
-	Update(ctx context.Context, key *TokenKey, entry *TokenEntry) error
+	UpdateWithOpts(ctx context.Context, key *TokenKey, entry *TokenEntry, opts ...table.UpdateOption) (bool, error)
 }
 
 // refreshLockerAPI is the subset of the token-refresh lock table the refresh
@@ -198,6 +206,9 @@ func (r *tokenRefreshReconciler) Reconcile(k any) (*reconciler.Result, error) {
 		return &reconciler.Result{RequeueAfter: timeUntilRefresh(entry, now)}, nil
 	}
 
+	// every write below is conditional on the entry read above, so a new
+	// grant or a revocation stored during the exchange is not overwritten
+	guard := refreshGuard(entry)
 	updated, err := r.refresh(ctx, key, entry)
 	if err != nil {
 		switch {
@@ -205,8 +216,13 @@ func (r *tokenRefreshReconciler) Reconcile(k any) (*reconciler.Result, error) {
 			// permanent — revoke the session and stop reconciling
 			entry.State = SessionRevoked
 			entry.ErrorReason = err.Error()
-			if uerr := r.tokens.Update(ctx, key, entry); uerr != nil {
+			applied, uerr := r.tokens.UpdateWithOpts(ctx, key, entry, guard)
+			if uerr != nil {
 				return nil, uerr
+			}
+			if !applied {
+				// the failure belongs to the grant that was replaced
+				return r.requeueStored(ctx, key)
 			}
 			return nil, nil
 		case errors.Is(err, errRefreshNotImplemented):
@@ -227,10 +243,33 @@ func (r *tokenRefreshReconciler) Reconcile(k any) (*reconciler.Result, error) {
 		// defensive: a refresh implementation must return a token on success
 		return nil, errors.Wrap(errors.Unknown, "oauth: refresh returned a nil token without an error")
 	}
-	if err := r.tokens.Update(ctx, key, updated); err != nil {
+	applied, err := r.tokens.UpdateWithOpts(ctx, key, updated, guard)
+	if err != nil {
 		return nil, err
 	}
+	if !applied {
+		// the refreshed copy of the old grant is discarded
+		return r.requeueStored(ctx, key)
+	}
 	return &reconciler.Result{RequeueAfter: timeUntilRefresh(updated, time.Now())}, nil
+}
+
+// requeueStored schedules the token from the entry stored now, after a refresh
+// write missed because the entry changed during the exchange: it stops when
+// the entry is revoked or gone, and otherwise requeues for the stored entry's
+// next refresh.
+func (r *tokenRefreshReconciler) requeueStored(ctx context.Context, key *TokenKey) (*reconciler.Result, error) {
+	current, err := storedToken(ctx, r.tokens, key)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if current.State == SessionRevoked {
+		return nil, nil
+	}
+	return &reconciler.Result{RequeueAfter: timeUntilRefresh(current, time.Now())}, nil
 }
 
 // tokenNeedsRefresh reports whether a token is close enough to expiry to warrant

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-core-stack/core/errors"
+	"github.com/go-core-stack/core/table"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -32,6 +33,13 @@ const (
 	// required, so retrying is pointless.
 	oauthErrInvalidGrant  = "invalid_grant"
 	oauthErrInvalidClient = "invalid_client"
+
+	// msgForcedRefreshHeldBack is the fixed message of the Unavailable error a
+	// forced refresh returns when a failed exchange is within its minimum
+	// interval. It deliberately repeats neither the stored ErrorReason nor any
+	// permanent-failure marker ("re-authorization required", invalid_grant,
+	// invalid_client), so a caller cannot mistake it for a revoked session.
+	msgForcedRefreshHeldBack = "oauth: the last refresh exchange failed less than the minimum interval ago; retry later"
 )
 
 // tokenStore is the subset of the token table the lifecycle API needs. The
@@ -40,6 +48,7 @@ const (
 type tokenStore interface {
 	Find(ctx context.Context, key *TokenKey) (*TokenEntry, error)
 	Update(ctx context.Context, key *TokenKey, entry *TokenEntry) error
+	UpdateWithOpts(ctx context.Context, key *TokenKey, entry *TokenEntry, opts ...table.UpdateOption) (bool, error)
 	DeleteKey(ctx context.Context, key *TokenKey) error
 	FindMany(ctx context.Context, filter any, offset, limit int32) ([]*TokenEntry, error)
 }
@@ -91,8 +100,37 @@ func (m *OAuthManager) GetToken(ctx context.Context, serverURL, clientRef, accou
 // refreshed token. A permanent failure (invalid_grant / invalid_client) marks
 // the session revoked and surfaces the error; a transient failure marks it
 // failed (keeping the existing token) and surfaces the error.
-func (m *OAuthManager) RefreshToken(ctx context.Context, serverURL, clientRef, accountID string) (*TokenEntry, error) {
-	return forceRefresh(ctx, m.tokenTable, m.tokenRefreshLocks, m.refreshToken, serverURL, clientRef, accountID)
+//
+// With WithMinInterval, a forced refresh does not exchange again within the
+// interval of the last refresh (it returns the stored token) or of a failed
+// exchange since then (it returns an Unavailable error). Without it every call
+// exchanges.
+//
+// If the stored token is replaced or revoked while the exchange is in flight,
+// the result is not written over it: the token stored now is returned instead.
+func (m *OAuthManager) RefreshToken(ctx context.Context, serverURL, clientRef, accountID string, opts ...RefreshOption) (*TokenEntry, error) {
+	return forceRefresh(ctx, m.tokenTable, m.tokenRefreshLocks, m.refreshToken, serverURL, clientRef, accountID, opts...)
+}
+
+// RefreshOption configures RefreshToken.
+type RefreshOption func(*refreshOptions)
+
+type refreshOptions struct {
+	minInterval time.Duration
+}
+
+// WithMinInterval sets the minimum interval between refresh exchanges for a
+// forced refresh. Within d of the token's last refresh, RefreshToken returns
+// the stored token without exchanging; while the session is failed and within
+// d of the last failed on-demand exchange, it returns an Unavailable error
+// without exchanging. A new grant from the authorization callback counts as a
+// refresh and makes the session active, so it is returned rather than held
+// back. Both instants are stored in whole seconds and the interval is counted
+// from the end of the stored second, so the hold lasts between d and d+1s.
+// Failures of the proactive reconciler do not record an attempt and hold
+// nothing back. d <= 0 is the same as not passing the option.
+func WithMinInterval(d time.Duration) RefreshOption {
+	return func(o *refreshOptions) { o.minInterval = d }
 }
 
 // RevokeToken revokes the token at the server's RFC 7009 revocation endpoint and
@@ -160,17 +198,23 @@ func getToken(ctx context.Context, tokens tokenStore, locks refreshLockerAPI, re
 	if !tokenNeedsRefresh(entry, time.Now()) {
 		return entry, nil
 	}
-	return lockedRefresh(ctx, tokens, locks, refresh, key, false)
+	return lockedRefresh(ctx, tokens, locks, refresh, key, false, 0)
 }
 
 // forceRefresh implements RefreshToken: a lock-guarded refresh regardless of
-// remaining lifetime.
-func forceRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAPI, refresh refreshFunc, serverURL, clientRef, accountID string) (*TokenEntry, error) {
+// remaining lifetime, held back only by a minimum interval when one is given.
+func forceRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAPI, refresh refreshFunc, serverURL, clientRef, accountID string, opts ...RefreshOption) (*TokenEntry, error) {
 	key, err := tokenKeyFor(serverURL, clientRef, accountID)
 	if err != nil {
 		return nil, err
 	}
-	return lockedRefresh(ctx, tokens, locks, refresh, key, true)
+	var o refreshOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return lockedRefresh(ctx, tokens, locks, refresh, key, true, o.minInterval)
 }
 
 // lockedRefresh is the shared on-demand refresh path used by GetToken and
@@ -185,8 +229,18 @@ func forceRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAPI
 //	transient err  → state=failed, keep the existing token, surface the error
 //
 // When force is false the re-read short-circuits if the token is no longer near
-// expiry, returning the fresh token without a network call.
-func lockedRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAPI, refresh refreshFunc, key *TokenKey, force bool) (*TokenEntry, error) {
+// expiry, returning the fresh token without a network call. When force is set
+// with a positive minInterval, the re-read short-circuits within that interval
+// of the last refresh, or, while the session is failed, of the last failed
+// exchange.
+//
+// Every write after the exchange is conditional on the stored entry still
+// holding the lastRefresh and state read under the lock (refreshGuard). The
+// authorization callback and RevokeToken do not take the refresh lock, so a
+// new grant or a revocation can land during the exchange; the write then
+// misses, and the entry stored now is returned without an error instead of
+// being overwritten.
+func lockedRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAPI, refresh refreshFunc, key *TokenKey, force bool, minInterval time.Duration) (*TokenEntry, error) {
 	lock, err := locks.TryAcquire(ctx, &TokenRefreshLockKey{ServerURL: key.ServerURL, ClientRef: key.ClientRef, AccountID: key.AccountID})
 	if err != nil {
 		return nil, errors.Wrapf(errors.GetErrCode(err),
@@ -221,10 +275,23 @@ func lockedRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAP
 	if entry.RefreshPolicy == RefreshPolicyNoRefresh {
 		return entry, nil
 	}
-	if !force && !tokenNeedsRefresh(entry, time.Now()) {
+	now := time.Now()
+	if !force && !tokenNeedsRefresh(entry, now) {
 		return entry, nil
 	}
+	if force && minInterval > 0 {
+		// A failed exchange counts only while the session is still failed: a
+		// new grant or a successful refresh makes it active and leaves an
+		// older LastRefreshAttempt in place, and must not be held back by it.
+		if entry.State == SessionFailed && withinInterval(entry.LastRefreshAttempt, now, minInterval) {
+			return nil, errors.Wrap(errors.Unavailable, msgForcedRefreshHeldBack)
+		}
+		if withinInterval(entry.LastRefresh, now, minInterval) {
+			return entry, nil
+		}
+	}
 
+	guard := refreshGuard(entry)
 	updated, err := refresh(ctx, key, entry)
 	if err != nil {
 		// Classify and record the failed state, then surface the error. State
@@ -236,29 +303,80 @@ func lockedRefresh(ctx context.Context, tokens tokenStore, locks refreshLockerAP
 			entry.State = SessionFailed
 		}
 		entry.ErrorReason = err.Error()
-		if uerr := tokens.Update(ctx, key, entry); uerr != nil {
+		entry.LastRefreshAttempt = time.Now().Unix()
+		applied, uerr := tokens.UpdateWithOpts(ctx, key, entry, guard)
+		if uerr != nil {
 			log.Printf("oauth: failed to persist state %d for %s after refresh failure: %s",
 				entry.State, key.id(), uerr)
+			return nil, err
+		}
+		if !applied {
+			// The entry changed during the exchange; this failure belongs
+			// to the token that was replaced, not to the one stored now.
+			return storedToken(ctx, tokens, key)
 		}
 		return nil, err
 	}
 	if updated == nil {
 		return nil, errors.Wrap(errors.Unknown, "oauth: refresh returned a nil token without an error")
 	}
-	// RevokeToken does not take this lock, so a revoke can land during the
-	// network-bound exchange above: it would read the pre-refresh active entry,
-	// revoke at the server, and persist SessionRevoked while we were waiting on
-	// the token endpoint. Re-read under the lock before persisting — if the
-	// session was revoked in that window, a still-accepted refresh token must NOT
-	// resurrect it; hand back the revoked entry and discard the refresh result.
-	if current, rerr := tokens.Find(ctx, key); rerr == nil && current.State == SessionRevoked {
-		return current, nil
-	}
-	if err := tokens.Update(ctx, key, updated); err != nil {
+	applied, err := tokens.UpdateWithOpts(ctx, key, updated, guard)
+	if err != nil {
 		return nil, errors.Wrapf(errors.GetErrCode(err),
 			"oauth: failed to persist refreshed token for %s: %s", key.id(), err)
 	}
+	if !applied {
+		// A revocation or a new grant landed during the exchange. A refresh
+		// of the old grant must not undo either: discard it and hand back
+		// what is stored now.
+		return storedToken(ctx, tokens, key)
+	}
 	return updated, nil
+}
+
+// withinInterval reports whether now is within d of the instant stamped as the
+// Unix second at. The stamp discards the fraction of its second, so d is
+// counted from the end of that second and never ends early.
+func withinInterval(at int64, now time.Time, d time.Duration) bool {
+	return now.Before(time.Unix(at+1, 0).Add(d))
+}
+
+// refreshGuard is the condition every refresh write carries: the stored entry
+// still holds the lastRefresh and state read under the lock before the
+// exchange. Every other writer of a token changes one of them — the
+// authorization callback stores a new grant with LastRefresh set to now,
+// RevokeToken sets the state to revoked — so a write that misses would have
+// overwritten one of theirs. Two writes that land on one entry within the same
+// second with the same state are not told apart.
+//
+// TokenEntry encodes itself (MarshalBSON), so the typed table conditions are
+// refused on it and the filter is given raw. LastRefresh is stored with
+// omitempty, so a zero value is matched as absent or 0.
+func refreshGuard(read *TokenEntry) table.UpdateOption {
+	return table.If(table.Raw(refreshGuardFilter(read)))
+}
+
+// refreshGuardFilter is the filter document refreshGuard applies.
+func refreshGuardFilter(read *TokenEntry) bson.M {
+	var lastRefresh any = read.LastRefresh
+	if read.LastRefresh == 0 {
+		lastRefresh = bson.M{"$in": bson.A{0, nil}}
+	}
+	return bson.M{"lastRefresh": lastRefresh, "state": read.State}
+}
+
+// storedToken reads the entry stored now, after a refresh write missed because
+// the entry changed during the exchange. An entry deleted in that window is a
+// NotFound error.
+func storedToken(ctx context.Context, tokens tokenFinder, key *TokenKey) (*TokenEntry, error) {
+	current, err := tokens.Find(ctx, key)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			return nil, errors.Wrapf(errors.NotFound, "oauth: no token for %s", key.id())
+		}
+		return nil, err
+	}
+	return current, nil
 }
 
 // refreshTokenExchange performs the RFC 6749 §6 refresh_token grant for a public

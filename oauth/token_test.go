@@ -9,11 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-core-stack/core/errors"
+	"github.com/go-core-stack/core/table"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -24,6 +26,7 @@ import (
 // mutating the result does not leak into the store before Update.
 type fakeTokenStore struct {
 	entries     map[TokenKey]*TokenEntry
+	served      map[TokenKey]TokenEntry // what Find last returned, per key
 	findCalls   int
 	updateCalls int
 	deleteCalls int
@@ -36,7 +39,7 @@ type fakeTokenStore struct {
 }
 
 func newFakeTokenStore() *fakeTokenStore {
-	return &fakeTokenStore{entries: map[TokenKey]*TokenEntry{}}
+	return &fakeTokenStore{entries: map[TokenKey]*TokenEntry{}, served: map[TokenKey]TokenEntry{}}
 }
 
 func (f *fakeTokenStore) Find(_ context.Context, key *TokenKey) (*TokenEntry, error) {
@@ -45,8 +48,36 @@ func (f *fakeTokenStore) Find(_ context.Context, key *TokenKey) (*TokenEntry, er
 	if !ok {
 		return nil, errors.Wrap(errors.NotFound, "token not found")
 	}
+	f.served[*key] = *e
 	cp := *e
 	return &cp, nil
+}
+
+// UpdateWithOpts models a conditional write. A table.UpdateOption cannot be
+// read back, so the fake applies the one condition this package writes —
+// refreshGuard of the entry Find last returned for the key — whenever any
+// option is passed; refreshGuardFilter's document is pinned separately. With
+// no option the write is unconditional and a missing entry is NotFound, as
+// for the real table.
+func (f *fakeTokenStore) UpdateWithOpts(_ context.Context, key *TokenKey, entry *TokenEntry, opts ...table.UpdateOption) (bool, error) {
+	stored, ok := f.entries[*key]
+	if len(opts) == 0 {
+		if !ok {
+			return false, errors.Wrap(errors.NotFound, "token not found")
+		}
+	} else if read, served := f.served[*key]; !ok || !served || !holdsRefreshGuard(stored, &read) {
+		return false, nil
+	}
+	f.updateCalls++
+	cp := *entry
+	f.entries[*key] = &cp
+	return true, nil
+}
+
+// holdsRefreshGuard reports whether stored still holds the lastRefresh and
+// state that refreshGuard(read) requires.
+func holdsRefreshGuard(stored, read *TokenEntry) bool {
+	return stored.LastRefresh == read.LastRefresh && stored.State == read.State
 }
 
 func (f *fakeTokenStore) Update(_ context.Context, key *TokenKey, entry *TokenEntry) error {
@@ -309,7 +340,7 @@ func TestLockedRefresh_PermanentRevokes(t *testing.T) {
 	permanent := fmt.Errorf("server said no: %w", errPermanentRefresh)
 	refresh := func(_ context.Context, _ *TokenKey, _ *TokenEntry) (*TokenEntry, error) { return nil, permanent }
 
-	_, err := lockedRefresh(context.Background(), tokens, locks, refresh, testTokenKey(), true)
+	_, err := lockedRefresh(context.Background(), tokens, locks, refresh, testTokenKey(), true, 0)
 	if !errors.Is(err, errPermanentRefresh) {
 		t.Fatalf("expected permanent refresh error surfaced, got %v", err)
 	}
@@ -326,7 +357,7 @@ func TestLockedRefresh_TransientFailsAndKeepsToken(t *testing.T) {
 	transient := errors.Wrap(errors.Unknown, "network blip")
 	refresh := func(_ context.Context, _ *TokenKey, _ *TokenEntry) (*TokenEntry, error) { return nil, transient }
 
-	_, err := lockedRefresh(context.Background(), tokens, locks, refresh, testTokenKey(), true)
+	_, err := lockedRefresh(context.Background(), tokens, locks, refresh, testTokenKey(), true, 0)
 	if err == nil || errors.Is(err, errPermanentRefresh) {
 		t.Fatalf("expected a transient (non-permanent) error, got %v", err)
 	}
@@ -344,7 +375,7 @@ func TestLockedRefresh_LockContention(t *testing.T) {
 	tokens.entries[*testTokenKey()] = &TokenEntry{State: SessionActive, RefreshToken: "rt"}
 	locks := &fakeLocker{acquireErr: errors.Wrap(errors.AlreadyExists, "held")}
 
-	_, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), true)
+	_, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), true, 0)
 	if err == nil {
 		t.Fatal("expected error when the refresh lock is contended")
 	}
@@ -359,7 +390,7 @@ func TestLockedRefresh_ConcurrentRereadSkips(t *testing.T) {
 	}
 	locks := &fakeLocker{}
 
-	got, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), false)
+	got, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), false, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -384,7 +415,7 @@ func TestLockedRefresh_RevokedSkipsEvenWhenForced(t *testing.T) {
 	}
 	locks := &fakeLocker{}
 
-	got, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), true)
+	got, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), true, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -418,7 +449,7 @@ func TestLockedRefresh_RevokeDuringExchangeWins(t *testing.T) {
 		return &TokenEntry{AccessToken: "new", State: SessionActive, ExpiresAt: time.Now().Add(time.Hour).Unix()}, nil
 	}
 
-	got, err := lockedRefresh(context.Background(), tokens, locks, refresh, testTokenKey(), false)
+	got, err := lockedRefresh(context.Background(), tokens, locks, refresh, testTokenKey(), false, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -444,7 +475,7 @@ func TestLockedRefresh_NoRefreshShortCircuits(t *testing.T) {
 	}
 	locks := &fakeLocker{}
 
-	got, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), true)
+	got, err := lockedRefresh(context.Background(), tokens, locks, failRefresh(t), testTokenKey(), true, 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -453,6 +484,335 @@ func TestLockedRefresh_NoRefreshShortCircuits(t *testing.T) {
 	}
 	if tokens.updateCalls != 0 {
 		t.Errorf("NoRefresh token must not be persisted/refreshed, got %d updates", tokens.updateCalls)
+	}
+}
+
+// --- conditional refresh writes ---
+
+// newGrant is the entry a concurrent authorization callback stores for the
+// test key while a refresh exchange is in flight: a different token with
+// LastRefresh set to its own instant.
+func newGrant() *TokenEntry {
+	return &TokenEntry{
+		AccessToken: "granted", RefreshToken: "rt-granted", State: SessionActive,
+		ExpiresAt: time.Now().Add(time.Hour).Unix(), LastRefresh: time.Now().Unix(),
+	}
+}
+
+// staleEntry is the entry read under the lock before the exchange: refreshed
+// an hour ago and due for refresh.
+func staleEntry() *TokenEntry {
+	return &TokenEntry{
+		AccessToken: "old", RefreshToken: "rt", State: SessionActive,
+		ExpiresAt: time.Now().Add(time.Minute).Unix(), LastRefresh: time.Now().Add(-time.Hour).Unix(),
+	}
+}
+
+// Each lockedRefresh write — the failure write (transient or permanent) and the
+// success write — must not overwrite a grant stored during the exchange: the
+// new grant survives unchanged and is returned without an error.
+func TestLockedRefresh_NewGrantDuringExchangeSurvives(t *testing.T) {
+	outcomes := map[string]func() (*TokenEntry, error){
+		"transient failure": func() (*TokenEntry, error) { return nil, errors.Wrap(errors.Unknown, "network blip") },
+		"permanent failure": func() (*TokenEntry, error) { return nil, fmt.Errorf("server said no: %w", errPermanentRefresh) },
+		"success": func() (*TokenEntry, error) {
+			return &TokenEntry{AccessToken: "refreshed-old", State: SessionActive, LastRefresh: time.Now().Unix()}, nil
+		},
+	}
+	for name, outcome := range outcomes {
+		t.Run(name, func(t *testing.T) {
+			tokens := newFakeTokenStore()
+			tokens.entries[*testTokenKey()] = staleEntry()
+			grant := newGrant()
+			refresh := func(_ context.Context, key *TokenKey, _ *TokenEntry) (*TokenEntry, error) {
+				cp := *grant
+				tokens.entries[*key] = &cp // the callback's upsert, without the refresh lock
+				return outcome()
+			}
+
+			got, err := lockedRefresh(context.Background(), tokens, &fakeLocker{}, refresh, testTokenKey(), true, 0)
+			if err != nil {
+				t.Fatalf("a write that missed must return the stored entry without an error, got %v", err)
+			}
+			if !reflect.DeepEqual(got, grant) {
+				t.Errorf("returned %+v, want the new grant %+v", got, grant)
+			}
+			if stored := tokens.entries[*testTokenKey()]; !reflect.DeepEqual(stored, grant) {
+				t.Errorf("the new grant must survive unchanged, stored %+v", stored)
+			}
+		})
+	}
+}
+
+// Each lockedRefresh write must not re-create an entry deleted during the
+// exchange; the re-read's NotFound is returned.
+func TestLockedRefresh_DeletedDuringExchange(t *testing.T) {
+	outcomes := map[string]func() (*TokenEntry, error){
+		"transient failure": func() (*TokenEntry, error) { return nil, errors.Wrap(errors.Unknown, "network blip") },
+		"permanent failure": func() (*TokenEntry, error) { return nil, fmt.Errorf("server said no: %w", errPermanentRefresh) },
+		"success": func() (*TokenEntry, error) {
+			return &TokenEntry{AccessToken: "refreshed-old", State: SessionActive, LastRefresh: time.Now().Unix()}, nil
+		},
+	}
+	for name, outcome := range outcomes {
+		t.Run(name, func(t *testing.T) {
+			tokens := newFakeTokenStore()
+			tokens.entries[*testTokenKey()] = staleEntry()
+			refresh := func(_ context.Context, key *TokenKey, _ *TokenEntry) (*TokenEntry, error) {
+				delete(tokens.entries, *key)
+				return outcome()
+			}
+
+			got, err := lockedRefresh(context.Background(), tokens, &fakeLocker{}, refresh, testTokenKey(), true, 0)
+			if !errors.IsNotFound(err) {
+				t.Fatalf("expected NotFound for an entry deleted during the exchange, got %v (entry %+v)", err, got)
+			}
+			if _, ok := tokens.entries[*testTokenKey()]; ok {
+				t.Errorf("a deleted entry must not be re-created")
+			}
+		})
+	}
+}
+
+// The failure write records the attempt, so a forced refresh with a minimum
+// interval can hold back the next exchange.
+func TestLockedRefresh_FailureRecordsAttempt(t *testing.T) {
+	tokens := newFakeTokenStore()
+	tokens.entries[*testTokenKey()] = staleEntry()
+	refresh := func(_ context.Context, _ *TokenKey, _ *TokenEntry) (*TokenEntry, error) {
+		return nil, errors.Wrap(errors.Unknown, "network blip")
+	}
+	before := time.Now().Unix()
+
+	if _, err := lockedRefresh(context.Background(), tokens, &fakeLocker{}, refresh, testTokenKey(), true, 0); err == nil {
+		t.Fatal("expected the transient error")
+	}
+	stored := tokens.entries[*testTokenKey()]
+	if stored.LastRefreshAttempt < before || stored.LastRefreshAttempt <= stored.LastRefresh {
+		t.Errorf("failure must set LastRefreshAttempt after LastRefresh, got attempt %d lastRefresh %d",
+			stored.LastRefreshAttempt, stored.LastRefresh)
+	}
+}
+
+// refreshGuardFilter is the condition sent to the store: the read entry's
+// lastRefresh and state, with a zero lastRefresh matched as absent or 0
+// because it is stored with omitempty.
+func TestRefreshGuardFilter(t *testing.T) {
+	got := refreshGuardFilter(&TokenEntry{LastRefresh: 1700000000, State: SessionFailed})
+	want := bson.M{"lastRefresh": int64(1700000000), "state": SessionFailed}
+	if len(got) != len(want) || got["lastRefresh"] != want["lastRefresh"] || got["state"] != want["state"] {
+		t.Errorf("guard = %v, want %v", got, want)
+	}
+
+	zero := refreshGuardFilter(&TokenEntry{State: SessionActive})
+	in, ok := zero["lastRefresh"].(bson.M)
+	if !ok {
+		t.Fatalf("zero lastRefresh must be an $in condition, got %#v", zero["lastRefresh"])
+	}
+	vals, _ := in["$in"].(bson.A)
+	if len(vals) != 2 || vals[0] != 0 || vals[1] != nil {
+		t.Errorf("zero lastRefresh must match 0 or absent, got %#v", in)
+	}
+	if zero["state"] != SessionActive {
+		t.Errorf("state = %v, want %v", zero["state"], SessionActive)
+	}
+}
+
+// --- forced refresh minimum interval ---
+
+// countingRefresh returns a refresh func that counts its calls and succeeds.
+func countingRefresh(calls *int) refreshFunc {
+	return func(_ context.Context, _ *TokenKey, e *TokenEntry) (*TokenEntry, error) {
+		*calls++
+		updated := *e
+		updated.AccessToken = fmt.Sprintf("new-%d", *calls)
+		updated.State = SessionActive
+		updated.ErrorReason = ""
+		updated.LastRefresh = time.Now().Unix()
+		return &updated, nil
+	}
+}
+
+func TestForceRefresh_MinIntervalAfterRefresh(t *testing.T) {
+	tokens := newFakeTokenStore()
+	entry := staleEntry()
+	entry.LastRefresh = time.Now().Add(-10 * time.Second).Unix()
+	tokens.entries[*testTokenKey()] = entry
+
+	got, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, failRefresh(t),
+		"https://api.example.com", "", "acct-1", WithMinInterval(time.Minute))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.AccessToken != "old" {
+		t.Errorf("within the interval of a refresh the stored token is returned, got %q", got.AccessToken)
+	}
+	if tokens.updateCalls != 0 {
+		t.Errorf("nothing must be written, got %d updates", tokens.updateCalls)
+	}
+}
+
+func TestForceRefresh_MinIntervalAfterFailedAttempt(t *testing.T) {
+	tokens := newFakeTokenStore()
+	entry := staleEntry() // LastRefresh an hour ago
+	entry.State = SessionFailed
+	entry.ErrorReason = "oauth: https://as.example.com/token rejected refresh (HTTP 400, invalid_grant): oauth: permanent refresh failure (re-authorization required)"
+	entry.LastRefreshAttempt = time.Now().Add(-10 * time.Second).Unix()
+	tokens.entries[*testTokenKey()] = entry
+
+	_, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, failRefresh(t),
+		"https://api.example.com", "", "acct-1", WithMinInterval(time.Minute))
+	if !errors.IsUnavailable(err) {
+		t.Fatalf("expected Unavailable within the interval of a failed attempt, got %v", err)
+	}
+	msg := err.Error()
+	for _, marker := range []string{"re-authorization required", oauthErrInvalidGrant, oauthErrInvalidClient} {
+		if strings.Contains(msg, marker) {
+			t.Errorf("message %q must not contain %q", msg, marker)
+		}
+	}
+	if strings.Contains(msg, entry.ErrorReason) {
+		t.Errorf("message %q must not repeat the stored ErrorReason", msg)
+	}
+	if tokens.updateCalls != 0 {
+		t.Errorf("nothing must be written, got %d updates", tokens.updateCalls)
+	}
+}
+
+func TestForceRefresh_MinIntervalElapsedExchanges(t *testing.T) {
+	cases := map[string]func(*TokenEntry){
+		"after a refresh": func(e *TokenEntry) { e.LastRefresh = time.Now().Add(-2 * time.Minute).Unix() },
+		"after a failed attempt": func(e *TokenEntry) {
+			e.State = SessionFailed
+			e.LastRefreshAttempt = time.Now().Add(-2 * time.Minute).Unix()
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			tokens := newFakeTokenStore()
+			entry := staleEntry()
+			setup(entry)
+			tokens.entries[*testTokenKey()] = entry
+			calls := 0
+
+			got, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, countingRefresh(&calls),
+				"https://api.example.com", "", "acct-1", WithMinInterval(time.Minute))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls != 1 || got.AccessToken != "new-1" {
+				t.Errorf("after the interval one exchange is made, got %d calls, token %q", calls, got.AccessToken)
+			}
+		})
+	}
+}
+
+// Two forced calls made on the same stale view — each caller decided to refresh
+// before taking the lock — make one exchange: the second sees the first's
+// refresh under the lock.
+func TestForceRefresh_MinIntervalTwoCallsOneExchange(t *testing.T) {
+	tokens := newFakeTokenStore()
+	tokens.entries[*testTokenKey()] = staleEntry()
+	calls := 0
+	refresh := countingRefresh(&calls)
+
+	for i := 0; i < 2; i++ {
+		got, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, refresh,
+			"https://api.example.com", "", "acct-1", WithMinInterval(time.Minute))
+		if err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+		if got.AccessToken != "new-1" {
+			t.Errorf("call %d: got %q, want the one refreshed token", i, got.AccessToken)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("expected one exchange, got %d", calls)
+	}
+}
+
+// A failed exchange in the same second as the last refresh still holds back
+// the next forced exchange: the session is failed, whatever the timestamps.
+func TestForceRefresh_MinIntervalFailureSameSecondAsRefresh(t *testing.T) {
+	tokens := newFakeTokenStore()
+	now := time.Now().Unix()
+	entry := staleEntry()
+	entry.State = SessionFailed
+	entry.LastRefresh = now
+	entry.LastRefreshAttempt = now
+	tokens.entries[*testTokenKey()] = entry
+
+	_, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, failRefresh(t),
+		"https://api.example.com", "", "acct-1", WithMinInterval(time.Minute))
+	if !errors.IsUnavailable(err) {
+		t.Fatalf("expected Unavailable for a failed session within the interval, got %v", err)
+	}
+}
+
+// The interval is counted from the end of the stored second: an instant
+// stamped as second 100 may have been as late as 100.999, so a one-second
+// interval holds until 102 and not until 101.
+func TestWithinInterval_CountsFromEndOfSecond(t *testing.T) {
+	cases := []struct {
+		now  time.Time
+		want bool
+	}{
+		{time.Unix(101, 500*int64(time.Millisecond)), true},
+		{time.Unix(101, 999*int64(time.Millisecond)), true},
+		{time.Unix(102, 0), false},
+		{time.Unix(102, 1), false},
+	}
+	for _, c := range cases {
+		if got := withinInterval(100, c.now, time.Second); got != c.want {
+			t.Errorf("withinInterval(100, %s, 1s) = %v, want %v", c.now.Format("05.000"), got, c.want)
+		}
+	}
+}
+
+// A new grant stored in the same second as a failed attempt is returned, not
+// held back: the grant makes the session active.
+func TestForceRefresh_MinIntervalNewGrantSameSecond(t *testing.T) {
+	tokens := newFakeTokenStore()
+	now := time.Now().Unix()
+	grant := newGrant()
+	grant.LastRefresh = now
+	grant.LastRefreshAttempt = now // left in place by the callback's $set
+	tokens.entries[*testTokenKey()] = grant
+
+	got, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, failRefresh(t),
+		"https://api.example.com", "", "acct-1", WithMinInterval(time.Minute))
+	if err != nil {
+		t.Fatalf("a new grant must not be held back, got %v", err)
+	}
+	if got.AccessToken != "granted" {
+		t.Errorf("expected the new grant, got %q", got.AccessToken)
+	}
+}
+
+// WithMinInterval(d) with d <= 0 behaves as no option: a recent refresh and a
+// recent failed attempt do not hold back the exchange. The attempt is stamped
+// ahead of this clock, as by a replica whose clock runs ahead, so a negative d
+// would hold it back if it were applied.
+func TestForceRefresh_MinIntervalNonPositiveIsNoOption(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Minute} {
+		t.Run(d.String(), func(t *testing.T) {
+			tokens := newFakeTokenStore()
+			entry := staleEntry()
+			now := time.Now().Unix()
+			entry.LastRefresh = now - 1
+			entry.LastRefreshAttempt = now + 120
+			entry.State = SessionFailed
+			tokens.entries[*testTokenKey()] = entry
+			calls := 0
+
+			if _, err := forceRefresh(context.Background(), tokens, &fakeLocker{}, countingRefresh(&calls),
+				"https://api.example.com", "", "acct-1", WithMinInterval(d)); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls != 1 {
+				t.Errorf("expected one exchange, got %d", calls)
+			}
+		})
 	}
 }
 

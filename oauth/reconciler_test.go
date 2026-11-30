@@ -5,11 +5,14 @@ package oauth
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/go-core-stack/core/errors"
 	coresync "github.com/go-core-stack/core/sync"
+	"github.com/go-core-stack/core/table"
 )
 
 // --- fakes (the small table/lock interfaces are mockable; db.StoreCollection,
@@ -38,12 +41,13 @@ func (f *fakePendingTable) DeleteKey(_ context.Context, key *PendingAuthStateKey
 
 type fakeTokenTable struct {
 	entries     map[TokenKey]*TokenEntry
+	served      map[TokenKey]TokenEntry // what Find last returned, per key
 	findCalls   int
 	updateCalls int
 }
 
 func newFakeTokenTable() *fakeTokenTable {
-	return &fakeTokenTable{entries: map[TokenKey]*TokenEntry{}}
+	return &fakeTokenTable{entries: map[TokenKey]*TokenEntry{}, served: map[TokenKey]TokenEntry{}}
 }
 
 func (f *fakeTokenTable) Find(_ context.Context, key *TokenKey) (*TokenEntry, error) {
@@ -52,8 +56,27 @@ func (f *fakeTokenTable) Find(_ context.Context, key *TokenKey) (*TokenEntry, er
 	if !ok {
 		return nil, errors.Wrap(errors.NotFound, "token not found")
 	}
+	f.served[*key] = *e
 	cp := *e
 	return &cp, nil
+}
+
+// UpdateWithOpts models a conditional write as fakeTokenStore.UpdateWithOpts
+// does: with any option, it applies refreshGuard of the entry Find last
+// returned for the key.
+func (f *fakeTokenTable) UpdateWithOpts(_ context.Context, key *TokenKey, entry *TokenEntry, opts ...table.UpdateOption) (bool, error) {
+	stored, ok := f.entries[*key]
+	if len(opts) == 0 {
+		if !ok {
+			return false, errors.Wrap(errors.NotFound, "token not found")
+		}
+	} else if read, served := f.served[*key]; !ok || !served || !holdsRefreshGuard(stored, &read) {
+		return false, nil
+	}
+	f.updateCalls++
+	cp := *entry
+	f.entries[*key] = &cp
+	return true, nil
 }
 
 func (f *fakeTokenTable) Update(_ context.Context, key *TokenKey, entry *TokenEntry) error {
@@ -420,6 +443,113 @@ func TestTokenReconciler_NotFoundIsNoOp(t *testing.T) {
 
 // failRefresh returns a refresh func that fails the test if it is ever called —
 // used by cases where refresh must not be attempted.
+// reconcilerOutcomes are the two reconciler exchanges that write: a permanent
+// failure (revoke) and a success.
+func reconcilerOutcomes() map[string]func() (*TokenEntry, error) {
+	return map[string]func() (*TokenEntry, error){
+		"permanent failure": func() (*TokenEntry, error) {
+			return nil, fmt.Errorf("server said no: %w", errPermanentRefresh)
+		},
+		"success": func() (*TokenEntry, error) {
+			return &TokenEntry{AccessToken: "refreshed-old", State: SessionActive,
+				ExpiresAt: time.Now().Add(time.Hour).Unix(), LastRefresh: time.Now().Unix()}, nil
+		},
+	}
+}
+
+// A grant stored during the exchange survives each reconciler write unchanged,
+// and the reconciler requeues from it.
+func TestTokenReconciler_NewGrantDuringExchangeSurvives(t *testing.T) {
+	for name, outcome := range reconcilerOutcomes() {
+		t.Run(name, func(t *testing.T) {
+			ft := newFakeTokenTable()
+			ft.entries[*tokenKey()] = &TokenEntry{AccessToken: "old", RefreshToken: "rt", State: SessionActive,
+				ExpiresAt: time.Now().Add(time.Minute).Unix(), LastRefresh: time.Now().Add(-time.Hour).Unix()}
+			grant := &TokenEntry{AccessToken: "granted", RefreshToken: "rt-granted", State: SessionActive,
+				ExpiresAt: time.Now().Add(time.Hour).Unix(), LastRefresh: time.Now().Unix()}
+			r := &tokenRefreshReconciler{
+				tokens: ft,
+				locks:  &fakeLocker{},
+				refresh: func(_ context.Context, key *TokenKey, _ *TokenEntry) (*TokenEntry, error) {
+					cp := *grant
+					ft.entries[*key] = &cp
+					return outcome()
+				},
+			}
+
+			res, err := r.Reconcile(tokenKey())
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if stored := ft.entries[*tokenKey()]; !reflect.DeepEqual(stored, grant) {
+				t.Errorf("the new grant must survive unchanged, stored %+v", stored)
+			}
+			want := timeUntilRefresh(grant, time.Now())
+			if res == nil || res.RequeueAfter < want-time.Second || res.RequeueAfter > want+time.Second {
+				t.Errorf("expected a requeue from the new grant (about %s), got %+v", want, res)
+			}
+		})
+	}
+}
+
+// A grant revoked during the exchange stays revoked and the reconciler stops.
+func TestTokenReconciler_RevokedDuringExchangeStops(t *testing.T) {
+	for name, outcome := range reconcilerOutcomes() {
+		t.Run(name, func(t *testing.T) {
+			ft := newFakeTokenTable()
+			ft.entries[*tokenKey()] = &TokenEntry{AccessToken: "old", RefreshToken: "rt", State: SessionActive,
+				ExpiresAt: time.Now().Add(time.Minute).Unix(), LastRefresh: time.Now().Add(-time.Hour).Unix()}
+			r := &tokenRefreshReconciler{
+				tokens: ft,
+				locks:  &fakeLocker{},
+				refresh: func(_ context.Context, key *TokenKey, e *TokenEntry) (*TokenEntry, error) {
+					revoked := *e
+					revoked.State = SessionRevoked
+					revoked.ErrorReason = "revoked by the user"
+					ft.entries[*key] = &revoked
+					return outcome()
+				},
+			}
+
+			res, err := r.Reconcile(tokenKey())
+			if err != nil || res != nil {
+				t.Fatalf("expected the reconciler to stop, got %+v, %v", res, err)
+			}
+			if stored := ft.entries[*tokenKey()]; stored.State != SessionRevoked || stored.ErrorReason != "revoked by the user" {
+				t.Errorf("the revocation must survive unchanged, stored %+v", stored)
+			}
+		})
+	}
+}
+
+// An entry deleted during the exchange is not re-created, and the reconciler
+// stops for that token.
+func TestTokenReconciler_DeletedDuringExchangeStops(t *testing.T) {
+	for name, outcome := range reconcilerOutcomes() {
+		t.Run(name, func(t *testing.T) {
+			ft := newFakeTokenTable()
+			ft.entries[*tokenKey()] = &TokenEntry{AccessToken: "old", RefreshToken: "rt", State: SessionActive,
+				ExpiresAt: time.Now().Add(time.Minute).Unix(), LastRefresh: time.Now().Add(-time.Hour).Unix()}
+			r := &tokenRefreshReconciler{
+				tokens: ft,
+				locks:  &fakeLocker{},
+				refresh: func(_ context.Context, key *TokenKey, _ *TokenEntry) (*TokenEntry, error) {
+					delete(ft.entries, *key)
+					return outcome()
+				},
+			}
+
+			res, err := r.Reconcile(tokenKey())
+			if err != nil || res != nil {
+				t.Fatalf("expected the reconciler to stop, got %+v, %v", res, err)
+			}
+			if _, ok := ft.entries[*tokenKey()]; ok {
+				t.Errorf("a deleted entry must not be re-created")
+			}
+		})
+	}
+}
+
 func failRefresh(t *testing.T) refreshFunc {
 	t.Helper()
 	return func(_ context.Context, _ *TokenKey, _ *TokenEntry) (*TokenEntry, error) {
