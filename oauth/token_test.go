@@ -273,7 +273,7 @@ func TestGetToken_RevokedReturnedAsIs(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got.State != SessionRevoked {
-		t.Errorf("expected revoked token returned as-is, got %q", got.State)
+		t.Errorf("expected revoked token returned as-is, got %d", got.State)
 	}
 	if locks.acquired != 0 {
 		t.Errorf("a revoked token must not be refreshed")
@@ -363,7 +363,7 @@ func TestLockedRefresh_TransientFailsAndKeepsToken(t *testing.T) {
 	}
 	stored := tokens.entries[*testTokenKey()]
 	if stored.State != SessionFailed {
-		t.Errorf("transient failure must mark state failed, got %q", stored.State)
+		t.Errorf("transient failure must mark state failed, got %d", stored.State)
 	}
 	if stored.AccessToken != "old" {
 		t.Errorf("transient failure must keep the existing token, got %q", stored.AccessToken)
@@ -420,7 +420,7 @@ func TestLockedRefresh_RevokedSkipsEvenWhenForced(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got.State != SessionRevoked {
-		t.Errorf("revoked session must be returned as-is, got state %q", got.State)
+		t.Errorf("revoked session must be returned as-is, got state %d", got.State)
 	}
 	if tokens.updateCalls != 0 {
 		t.Errorf("revoked session must not be persisted/refreshed, got %d updates", tokens.updateCalls)
@@ -454,13 +454,13 @@ func TestLockedRefresh_RevokeDuringExchangeWins(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got.State != SessionRevoked {
-		t.Errorf("revoke landing mid-exchange must win, got state %q", got.State)
+		t.Errorf("revoke landing mid-exchange must win, got state %d", got.State)
 	}
 	if got.AccessToken != "old" {
 		t.Errorf("refreshed token must be discarded, got %q", got.AccessToken)
 	}
 	if stored := tokens.entries[*testTokenKey()]; stored.State != SessionRevoked || stored.AccessToken != "old" {
-		t.Errorf("store must retain the revoked entry, got state %q token %q", stored.State, stored.AccessToken)
+		t.Errorf("store must retain the revoked entry, got state %d token %q", stored.State, stored.AccessToken)
 	}
 }
 
@@ -861,7 +861,7 @@ func TestRefreshTokenExchange_Success(t *testing.T) {
 		t.Errorf("RefreshToken should update from the response, got %q", got.RefreshToken)
 	}
 	if got.State != SessionActive {
-		t.Errorf("State = %q, want active", got.State)
+		t.Errorf("State = %d, want active", got.State)
 	}
 	if got.ErrorReason != "" {
 		t.Errorf("ErrorReason should clear on success, got %q", got.ErrorReason)
@@ -1326,7 +1326,7 @@ func TestGetSessionState(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if st != SessionFailed {
-		t.Errorf("state = %q, want %q", st, SessionFailed)
+		t.Errorf("state = %d, want %d", st, SessionFailed)
 	}
 
 	if _, err := getSessionState(context.Background(), tokens, "https://api.example.com", "", "missing"); !errors.IsNotFound(err) {
@@ -1432,10 +1432,10 @@ func TestTokenLifecycle_WithClientRef(t *testing.T) {
 		_ = err
 	}
 	if tokens.entries[refKey].State != SessionRevoked {
-		t.Errorf("tenant-a token state = %q, want revoked", tokens.entries[refKey].State)
+		t.Errorf("tenant-a token state = %d, want revoked", tokens.entries[refKey].State)
 	}
 	if tokens.entries[dynKey].State != SessionActive {
-		t.Errorf("dynamic token must be untouched, state = %q", tokens.entries[dynKey].State)
+		t.Errorf("dynamic token must be untouched, state = %d", tokens.entries[dynKey].State)
 	}
 
 	st, err := getSessionState(context.Background(), tokens, "https://api.example.com", "tenant-a", "acct-1")
@@ -1443,7 +1443,7 @@ func TestTokenLifecycle_WithClientRef(t *testing.T) {
 		t.Fatalf("session state: %v", err)
 	}
 	if st != SessionRevoked {
-		t.Errorf("session state = %q, want revoked", st)
+		t.Errorf("session state = %d, want revoked", st)
 	}
 
 	if err := deleteToken(context.Background(), tokens, "https://api.example.com", "tenant-a", "acct-1"); err != nil {

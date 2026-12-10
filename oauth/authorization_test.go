@@ -356,7 +356,7 @@ func TestHandleCallback_SuccessfulExchange(t *testing.T) {
 		t.Errorf("TokenType = %q", entry.TokenType)
 	}
 	if entry.State != SessionActive {
-		t.Errorf("State = %q, want %q", entry.State, SessionActive)
+		t.Errorf("State = %d, want %d", entry.State, SessionActive)
 	}
 	if entry.ExpiresAt == 0 {
 		t.Error("ExpiresAt should be derived from expires_in")
@@ -720,7 +720,7 @@ func TestNewTokenEntry_ScopeFallback(t *testing.T) {
 		t.Errorf("ExpiresAt = %d, want 0 when expires_in is absent", entry.ExpiresAt)
 	}
 	if entry.State != SessionActive {
-		t.Errorf("State = %q", entry.State)
+		t.Errorf("State = %d", entry.State)
 	}
 }
 
