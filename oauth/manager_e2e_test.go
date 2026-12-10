@@ -243,7 +243,7 @@ func TestEndToEndFlow(t *testing.T) {
 		t.Fatalf("session state: %v", err)
 	}
 	if state != SessionRevoked {
-		t.Errorf("session state = %q, want revoked", state)
+		t.Errorf("session state = %d, want revoked", state)
 	}
 	list, err := listTokens(ctx, tokens, srvURL, "")
 	if err != nil {
